@@ -15,6 +15,8 @@ import com.datn.backend.repository.ProductRepository;
 import com.datn.backend.repository.UserRepository;
 import com.datn.backend.service.InventoryService;
 import lombok.RequiredArgsConstructor;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -28,6 +30,9 @@ public class InventoryServiceImpl implements InventoryService {
     private final InventoryTransactionRepository transactionRepository;
     private final ProductRepository productRepository;
     private final UserRepository userRepository;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     // =========================================================
     // GET INVENTORY BY PRODUCT ID
@@ -222,15 +227,18 @@ public class InventoryServiceImpl implements InventoryService {
                     "Sản phẩm đã có thông tin tồn kho: " + productId);
         }
 
+        // Inventory dùng shared primary key với Product thông qua @MapsId.
+        // Không set productId thủ công và không dùng JpaRepository.save() cho
+        // bản ghi mới, vì save() có thể chọn merge() khi ID đã có giá trị.
         Inventory inventory = Inventory.builder()
                 .product(product)
-                .productId(productId)
                 .quantityOnHand(quantity)
                 .quantityReserved(0)
                 .lowStockThreshold(5)
                 .build();
 
-        inventoryRepository.save(inventory);
+        entityManager.persist(inventory);
+        entityManager.flush();
 
         if (quantity > 0) {
             User user = userId != null
