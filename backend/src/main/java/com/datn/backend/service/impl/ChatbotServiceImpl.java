@@ -34,6 +34,7 @@ public class ChatbotServiceImpl implements ChatbotService {
     private final ChatMessageRepository messageRepository;
     private final UserRepository userRepository;
     private final ProductRepository productRepository;
+    private final CategoryRepository categoryRepository;
     private final InventoryRepository inventoryRepository;
     private final OrderRepository orderRepository;
     private final ObjectMapper objectMapper;
@@ -48,7 +49,7 @@ public class ChatbotServiceImpl implements ChatbotService {
     @Value("${ai.llm.model:gemini-2.5-flash}")
     private String llmModel;
 
-    private static final int MAX_PRODUCTS_IN_CONTEXT = 8;
+    private static final int MAX_PRODUCTS_IN_CONTEXT = 20;
     
 
     @Override
@@ -135,24 +136,25 @@ public class ChatbotServiceImpl implements ChatbotService {
 
         String requestedType = detectProductType(q);
         String requestedBrand = detectBrand(q, active);
+        Set<Integer> matchedCategoryIds = findMatchingCategoryIds(q);
+        boolean categoryIntent = !matchedCategoryIds.isEmpty();
 
         List<Product> candidates = active.stream()
                 .filter(product -> requestedType == null || matchesProductType(product, requestedType))
                 .filter(product -> requestedBrand == null || matchesBrand(product, requestedBrand))
+                .filter(product -> !categoryIntent || isInMatchedCategoryTree(product, matchedCategoryIds))
                 .toList();
 
-        // Không fallback sang sản phẩm bán chạy khi câu hỏi có bộ lọc cụ thể.
-        // Với câu hỏi chung không có loại/brand, chỉ xếp hạng từ khóa thực sự liên quan.
-        if (requestedType == null && requestedBrand == null) {
-            boolean broadCatalogQuestion = containsAny(q,
-                    "shop co nhung san pham nao", "cac san pham cua shop",
-                    "shop ban gi", "danh muc san pham", "san pham noi bat");
+        boolean broadCatalogQuestion = containsAny(q,
+                "shop co nhung san pham nao", "cac san pham cua shop",
+                "shop ban gi", "danh muc san pham", "san pham noi bat");
+
+        if (requestedType == null && requestedBrand == null && !categoryIntent) {
             if (broadCatalogQuestion) {
                 candidates = candidates.stream()
                         .sorted(Comparator.comparingInt(
                                 (Product product) -> Optional.ofNullable(product.getSoldCount()).orElse(0))
                                 .reversed())
-                        .limit(MAX_PRODUCTS_IN_CONTEXT)
                         .toList();
             } else {
                 candidates = candidates.stream()
@@ -166,11 +168,79 @@ public class ChatbotServiceImpl implements ChatbotService {
                         .comparingInt((Product product) -> relevance(product, q)).reversed()
                         .thenComparing(product -> Optional.ofNullable(product.getSoldCount()).orElse(0),
                                 Comparator.reverseOrder()))
-                .limit(MAX_PRODUCTS_IN_CONTEXT)
+                .limit(categoryIntent || broadCatalogQuestion ? MAX_PRODUCTS_IN_CONTEXT : 10)
                 .toList();
 
-        return new ProductSearchResult(ranked, requestedType, requestedBrand,
-                requestedType != null || requestedBrand != null);
+        String requestedCategory = categoryIntent ? "danh mục phù hợp" : null;
+        return new ProductSearchResult(ranked, requestedType, requestedBrand, requestedCategory,
+                requestedType != null || requestedBrand != null || categoryIntent);
+    }
+
+    /**
+     * Nhận diện danh mục dựa trên dữ liệu danh mục đang có trong DB, không phụ thuộc
+     * danh sách tên sản phẩm cố định. Có bổ sung một số nhóm từ đồng nghĩa phổ biến
+     * để câu hỏi khái quát như "thiết bị làm mát" khớp được danh mục thực tế.
+     */
+    private Set<Integer> findMatchingCategoryIds(String normalizedQuestion) {
+        List<Category> categories = categoryRepository.findAll();
+        Set<Integer> matched = new HashSet<>();
+
+        for (Category category : categories) {
+            String name = normalizeText(category.getName());
+            String slug = normalizeText(category.getSlug());
+            String description = normalizeText(category.getDescription());
+            if ((!name.isBlank() && containsPhrase(normalizedQuestion, name))
+                    || (!slug.isBlank() && containsPhrase(normalizedQuestion, slug))) {
+                matched.add(category.getCategoryId());
+            }
+            // Cụm từ trong câu hỏi có thể khớp các từ mô tả của danh mục.
+            if (hasMeaningfulTokenOverlap(normalizedQuestion, name)
+                    || hasMeaningfulTokenOverlap(normalizedQuestion, description)) {
+                matched.add(category.getCategoryId());
+            }
+        }
+
+        Map<String, List<String>> categoryAliases = new LinkedHashMap<>();
+        categoryAliases.put("lam mat", List.of("quat", "dieu hoa", "may lanh", "lam mat", "hoi nuoc"));
+        categoryAliases.put("thiet bi lam mat", List.of("quat", "dieu hoa", "may lanh", "lam mat", "hoi nuoc"));
+        categoryAliases.put("suoi am", List.of("may suoi", "suoi", "lam am"));
+        categoryAliases.put("loc khong khi", List.of("may loc khong khi", "loc khong khi"));
+        categoryAliases.put("nha bep", List.of("bep", "noi com", "lo vi song", "am sieu toc", "nha bep"));
+        categoryAliases.put("thiet bi nha bep", List.of("bep", "noi com", "lo vi song", "am sieu toc", "nha bep"));
+        categoryAliases.put("do gia dung", List.of("gia dung", "do gia dung"));
+
+        for (Map.Entry<String, List<String>> alias : categoryAliases.entrySet()) {
+            if (!containsPhrase(normalizedQuestion, alias.getKey())) continue;
+            for (Category category : categories) {
+                String categoryText = normalizeText(category.getName() + " "
+                        + category.getSlug() + " " + Objects.toString(category.getDescription(), ""));
+                if (alias.getValue().stream().anyMatch(term -> containsPhrase(categoryText, term))) {
+                    matched.add(category.getCategoryId());
+                }
+            }
+        }
+        return matched;
+    }
+
+    private boolean hasMeaningfulTokenOverlap(String question, String categoryText) {
+        if (categoryText == null || categoryText.isBlank()) return false;
+        Set<String> stop = Set.of("thiet", "bi", "san", "pham", "danh", "muc", "hang", "hoa", "cac");
+        List<String> tokens = Arrays.stream(question.split("\\s+"))
+                .filter(token -> token.length() >= 3 && !isStopWord(token) && !stop.contains(token))
+                .toList();
+        return !tokens.isEmpty() && tokens.stream().anyMatch(token ->
+                Arrays.stream(categoryText.split("\\s+")).anyMatch(categoryToken ->
+                        categoryToken.length() >= 3 && (categoryToken.contains(token) || token.contains(categoryToken))));
+    }
+
+    private boolean isInMatchedCategoryTree(Product product, Set<Integer> matchedCategoryIds) {
+        // Danh mục cha được hỏi thì sản phẩm ở danh mục con cũng được tính.
+        Category category = product.getCategory();
+        while (category != null) {
+            if (matchedCategoryIds.contains(category.getCategoryId())) return true;
+            category = category.getParent();
+        }
+        return false;
     }
 
     private String buildContext(Long userId, String question, ProductSearchResult search) {
@@ -199,7 +269,8 @@ public class ChatbotServiceImpl implements ChatbotService {
                 - Chỉ sử dụng sản phẩm trong danh sách bên dưới.
                 - Không tự thêm sản phẩm, thương hiệu, giá, tồn kho hoặc thông số không có trong dữ liệu.
                 - Nếu danh sách không có sản phẩm phù hợp, nói rõ chưa tìm thấy; không thay bằng sản phẩm bán chạy.
-                - Khi khách hỏi một loại sản phẩm/nhãn hiệu cụ thể, chỉ giới thiệu đúng loại và nhãn hiệu đó.
+                - Khi khách hỏi một loại sản phẩm/nhãn hiệu/danh mục cụ thể, chỉ giới thiệu đúng tập sản phẩm đã lọc cho yêu cầu đó.
+                - Không đưa sản phẩm ngoài danh sách hiện tại dù chúng từng xuất hiện trong lịch sử hội thoại.
                 - Giá bán ưu tiên là giá khuyến mãi nếu có, nếu không dùng giá niêm yết.
                 - Dữ liệu tồn kho là tồn khả dụng (số lượng thực tế trừ số đã giữ).
 
@@ -238,7 +309,8 @@ public class ChatbotServiceImpl implements ChatbotService {
 
     private String directCatalogAnswer(ProductSearchResult search, String question) {
         if (search.products().isEmpty()) {
-            String requested = search.requestedType() != null ? search.requestedType() : "sản phẩm";
+            String requested = search.requestedType() != null ? search.requestedType()
+                    : search.requestedCategory() != null ? search.requestedCategory() : "sản phẩm";
             if (search.requestedBrand() != null) requested += " " + search.requestedBrand();
             return "Hiện tại mình chưa tìm thấy " + requested
                     + " đang kinh doanh trong catalog. Mình không muốn báo nhầm giá của sản phẩm khác.";
@@ -407,7 +479,9 @@ public class ChatbotServiceImpl implements ChatbotService {
             List<Map<String, String>> messages = new ArrayList<>();
             messages.add(Map.of("role", "system", "content",
                     "Bạn là trợ lý CSKH của website Nhà Tiện Nghi. "
-                            + "Chỉ dùng dữ liệu trong context. Tuyệt đối không tự thêm sản phẩm hoặc thông tin. "
+                            + "Chỉ dùng dữ liệu sản phẩm trong context của lượt hỏi hiện tại. Tuyệt đối không tự thêm sản phẩm hoặc thông tin. "
+                            + "Không lấy sản phẩm từ lịch sử hội thoại để bổ sung vào danh sách hiện tại. "
+                            + "Nếu khách hỏi theo danh mục/nhóm nhu cầu, chỉ liệt kê sản phẩm đã được backend lọc trong danh sách hiện tại. "
                             + "Nếu context ghi không tìm thấy sản phẩm, phải nói chưa tìm thấy; không được đề xuất sản phẩm khác loại. "
                             + "Khi khách hỏi giá/tồn kho, chỉ nêu số liệu đúng như context. "
                             + "Không tiết lộ dữ liệu cá nhân; chỉ tra cứu đơn của user đã xác thực. "
@@ -490,7 +564,8 @@ public class ChatbotServiceImpl implements ChatbotService {
     }
 
     private record ProductSearchResult(List<Product> products, String requestedType,
-                                       String requestedBrand, boolean hasSpecificFilter) { }
+                                       String requestedBrand, String requestedCategory,
+                                       boolean hasSpecificFilter) { }
 
     @Override
     @Transactional(readOnly = true)
