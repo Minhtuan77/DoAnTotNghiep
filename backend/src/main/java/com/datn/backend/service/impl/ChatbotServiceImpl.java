@@ -185,52 +185,39 @@ public class ChatbotServiceImpl implements ChatbotService {
         List<Category> categories = categoryRepository.findAll();
         Set<Integer> matched = new HashSet<>();
 
+        // 1) Khớp chính xác theo tên/slug danh mục. Không dùng description
+        // hoặc giao nhau một từ vì các từ chung như "máy", "thiết bị" dễ
+        // kéo nhầm các danh mục không liên quan.
         for (Category category : categories) {
             String name = normalizeText(category.getName());
             String slug = normalizeText(category.getSlug());
-            String description = normalizeText(category.getDescription());
             if ((!name.isBlank() && containsPhrase(normalizedQuestion, name))
                     || (!slug.isBlank() && containsPhrase(normalizedQuestion, slug))) {
                 matched.add(category.getCategoryId());
             }
-            // Cụm từ trong câu hỏi có thể khớp các từ mô tả của danh mục.
-            if (hasMeaningfulTokenOverlap(normalizedQuestion, name)
-                    || hasMeaningfulTokenOverlap(normalizedQuestion, description)) {
-                matched.add(category.getCategoryId());
-            }
         }
 
+        // 2) Cụm nhu cầu phổ biến được ánh xạ sang các danh mục có tên/slug
+        // cụ thể. Chỉ kiểm tra tên/slug, tuyệt đối không quét description.
         Map<String, List<String>> categoryAliases = new LinkedHashMap<>();
-        categoryAliases.put("lam mat", List.of("quat", "dieu hoa", "may lanh", "lam mat", "hoi nuoc"));
-        categoryAliases.put("thiet bi lam mat", List.of("quat", "dieu hoa", "may lanh", "lam mat", "hoi nuoc"));
-        categoryAliases.put("suoi am", List.of("may suoi", "suoi", "lam am"));
+        categoryAliases.put("thiet bi lam mat", List.of("quat", "dieu hoa", "may lanh", "thiet bi lam mat"));
+        categoryAliases.put("lam mat", List.of("quat", "dieu hoa", "may lanh", "thiet bi lam mat"));
+        categoryAliases.put("suoi am", List.of("may suoi", "suoi am", "thiet bi suoi"));
         categoryAliases.put("loc khong khi", List.of("may loc khong khi", "loc khong khi"));
-        categoryAliases.put("nha bep", List.of("bep", "noi com", "lo vi song", "am sieu toc", "nha bep"));
         categoryAliases.put("thiet bi nha bep", List.of("bep", "noi com", "lo vi song", "am sieu toc", "nha bep"));
-        categoryAliases.put("do gia dung", List.of("gia dung", "do gia dung"));
+        categoryAliases.put("nha bep", List.of("bep", "noi com", "lo vi song", "am sieu toc", "nha bep"));
 
         for (Map.Entry<String, List<String>> alias : categoryAliases.entrySet()) {
             if (!containsPhrase(normalizedQuestion, alias.getKey())) continue;
             for (Category category : categories) {
-                String categoryText = normalizeText(category.getName() + " "
-                        + category.getSlug() + " " + Objects.toString(category.getDescription(), ""));
-                if (alias.getValue().stream().anyMatch(term -> containsPhrase(categoryText, term))) {
-                    matched.add(category.getCategoryId());
-                }
+                String categoryName = normalizeText(category.getName());
+                String categorySlug = normalizeText(category.getSlug());
+                boolean exactSemanticMatch = alias.getValue().stream().anyMatch(term ->
+                        containsPhrase(categoryName, term) || containsPhrase(categorySlug, term));
+                if (exactSemanticMatch) matched.add(category.getCategoryId());
             }
         }
         return matched;
-    }
-
-    private boolean hasMeaningfulTokenOverlap(String question, String categoryText) {
-        if (categoryText == null || categoryText.isBlank()) return false;
-        Set<String> stop = Set.of("thiet", "bi", "san", "pham", "danh", "muc", "hang", "hoa", "cac");
-        List<String> tokens = Arrays.stream(question.split("\\s+"))
-                .filter(token -> token.length() >= 3 && !isStopWord(token) && !stop.contains(token))
-                .toList();
-        return !tokens.isEmpty() && tokens.stream().anyMatch(token ->
-                Arrays.stream(categoryText.split("\\s+")).anyMatch(categoryToken ->
-                        categoryToken.length() >= 3 && (categoryToken.contains(token) || token.contains(categoryToken))));
     }
 
     private boolean isInMatchedCategoryTree(Product product, Set<Integer> matchedCategoryIds) {
