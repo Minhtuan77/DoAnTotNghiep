@@ -32,8 +32,8 @@ public class ChatbotServiceImpl implements ChatbotService {
     private final ObjectMapper objectMapper;
 
     @Value("${ai.llm.base-url:}") private String llmBaseUrl;
-    @Value("${ai.llm.api-key:}") private String llmApiKey;
-    @Value("${ai.llm.model:gpt-4.1-mini}") private String llmModel;
+    @Value("${ai.llm.api-key:AQ.Ab8RN6LFqa6yuYE7tiCBGWOhRhKXnIFRIoUARk2ggOJ1mAj-8QS}") private String llmApiKey;
+    @Value("${ai.llm.model:gemini-2.5-flash}") private String llmModel;
 
     @Override
     @Transactional

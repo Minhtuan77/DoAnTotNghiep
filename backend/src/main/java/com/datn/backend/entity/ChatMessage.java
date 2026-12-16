@@ -29,12 +29,12 @@ public class ChatMessage {
     @Column(name = "sender_type", nullable = false, length = 10)
     private ChatSenderType senderType;
 
-    @Lob
-    @Column(name = "message_text", nullable = false)
-    private String messageText;
-
-    // Ghi lại ngữ cảnh sản phẩm/đơn hàng... mà chatbot đã dùng để trả lời
-    // phục vụ audit và kiểm soát phạm vi dữ liệu của bot.
+   @Column(
+    name = "message_text",
+    columnDefinition = "LONGTEXT",
+    nullable = false
+)
+private String messageText;
     @Column(name = "referenced_entity_type", length = 30)
     private String referencedEntityType;
 
